@@ -8,23 +8,17 @@
 #include <signal.h>
 #include <wait.h>
 
-// ============================================================
-// YOUR PART: Server child process - sends one chunk
-// ============================================================
 void server_child_process(int client_fd, int chunk_id, const char* filename, 
                           off_t offset, size_t chunk_size) {
-    // Open the file
     int fd = open(filename, O_RDONLY);
     if (fd < 0) { perror("open file"); exit(EXIT_FAILURE); }
     
-    // Seek to the correct position
     if (lseek(fd, offset, SEEK_SET) == (off_t)-1) {
         perror("lseek");
         close(fd);
         exit(EXIT_FAILURE);
     }
 
-    // Read the chunk data
     void *buffer = malloc(chunk_size);
     if (!buffer) { perror("malloc"); close(fd); exit(EXIT_FAILURE); }
     
@@ -37,12 +31,10 @@ void server_child_process(int client_fd, int chunk_id, const char* filename,
     }
     close(fd);
 
-    // Prepare header (network byte order)
     chunk_header_t header;
     header.seq = htonl(chunk_id);
     header.size = htonl(chunk_size);
 
-    // Send header (8 bytes)
     size_t sent = 0;
     while (sent < HEADER_SIZE) {
         ssize_t n = send(client_fd, ((char*)&header) + sent, HEADER_SIZE - sent, 0);
@@ -55,7 +47,6 @@ void server_child_process(int client_fd, int chunk_id, const char* filename,
         sent += n;
     }
 
-    // Send payload
     sent = 0;
     while (sent < chunk_size) {
         ssize_t n = send(client_fd, ((char*)buffer) + sent, chunk_size - sent, 0);
@@ -73,9 +64,6 @@ void server_child_process(int client_fd, int chunk_id, const char* filename,
     exit(EXIT_SUCCESS);
 }
 
-// ============================================================
-// Server main (shared with Member B, but you can keep it)
-// ============================================================
 int main(int argc, char *argv[]) {
     if (argc != 2) {
         fprintf(stderr, "Usage: %s <input_file>\n", argv[0]);
@@ -83,12 +71,10 @@ int main(int argc, char *argv[]) {
     }
     const char *filename = argv[1];
 
-    // Get file size
     struct stat st;
     if (stat(filename, &st) != 0) { perror("stat"); exit(EXIT_FAILURE); }
     size_t total_size = st.st_size;
 
-    // Create listening socket
     int listen_fd = socket(AF_INET, SOCK_STREAM, 0);
     int opt = 1;
     setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
@@ -97,27 +83,41 @@ int main(int argc, char *argv[]) {
         .sin_port = htons(PORT),
         .sin_addr.s_addr = INADDR_ANY
     };
-    bind(listen_fd, (struct sockaddr*)&addr, sizeof(addr));
-    listen(listen_fd, 10);
+    
+    // Error check for bind
+    if (bind(listen_fd, (struct sockaddr*)&addr, sizeof(addr)) < 0) {
+        perror("bind");
+        exit(EXIT_FAILURE);
+    }
+    // Error check for listen
+    if (listen(listen_fd, 10) < 0) {
+        perror("listen");
+        exit(EXIT_FAILURE);
+    }
 
-    // Accept first connection to get N (number of chunks)
+    // ============================================================
+    // FIXED HANDSHAKE: Accept first connection, get N, send total_size
+    // ============================================================
     int first_fd = accept(listen_fd, NULL, NULL);
     uint32_t net_N;
     recv(first_fd, &net_N, 4, MSG_WAITALL);
     int N = ntohl(net_N);
+    
+    // Send total file size back to the client
+    uint32_t net_size = htonl(total_size);
+    send(first_fd, &net_size, 4, 0);
+    
     close(first_fd);
 
     printf("Server: Transferring %zu bytes using %d chunks\n", total_size, N);
     size_t chunk_size = (total_size + N - 1) / N;
 
-    // Accept all N connections
     int client_fds[N];
     for (int i = 0; i < N; i++) {
         client_fds[i] = accept(listen_fd, NULL, NULL);
         printf("Server: Accepted connection %d\n", i + 1);
     }
 
-    // Fork children
     for (int i = 0; i < N; i++) {
         pid_t pid = fork();
         if (pid == 0) {
@@ -128,7 +128,6 @@ int main(int argc, char *argv[]) {
         }
     }
 
-    // Wait for all children
     for (int i = 0; i < N; i++) wait(NULL);
     close(listen_fd);
     return 0;
