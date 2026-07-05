@@ -31,6 +31,7 @@
 
 ## 🛠️ Compilation & Execution
 chmod +x run_test.sh
+
 ./run_test.sh
 
 ### Prerequisites
