@@ -6,7 +6,10 @@
 #include <sys/stat.h>
 #include <arpa/inet.h>
 #include <signal.h>
-#include <wait.h>
+#include <sys/wait.h>
+
+// Ignore SIGPIPE so a broken pipe doesn't kill the server process
+#include <signal.h>
 
 void server_child_process(int client_fd, int chunk_id, const char* filename, 
                           off_t offset, size_t chunk_size) {
@@ -38,8 +41,14 @@ void server_child_process(int client_fd, int chunk_id, const char* filename,
     size_t sent = 0;
     while (sent < HEADER_SIZE) {
         ssize_t n = send(client_fd, ((char*)&header) + sent, HEADER_SIZE - sent, 0);
-        if (n <= 0) {
-            perror("send header");
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            fprintf(stderr, "send header failed (chunk %d): %s\n", chunk_id, strerror(errno));
+            free(buffer);
+            close(client_fd);
+            exit(EXIT_FAILURE);
+        } else if (n == 0) {
+            fprintf(stderr, "send header returned 0 (chunk %d)\n", chunk_id);
             free(buffer);
             close(client_fd);
             exit(EXIT_FAILURE);
@@ -47,17 +56,27 @@ void server_child_process(int client_fd, int chunk_id, const char* filename,
         sent += n;
     }
 
+    fprintf(stderr, "server: sent header for chunk %d size %zu\n", chunk_id, chunk_size);
+
     sent = 0;
     while (sent < chunk_size) {
         ssize_t n = send(client_fd, ((char*)buffer) + sent, chunk_size - sent, 0);
-        if (n <= 0) {
-            perror("send payload");
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            fprintf(stderr, "send payload failed (chunk %d): %s\n", chunk_id, strerror(errno));
+            free(buffer);
+            close(client_fd);
+            exit(EXIT_FAILURE);
+        } else if (n == 0) {
+            fprintf(stderr, "send payload returned 0 (chunk %d)\n", chunk_id);
             free(buffer);
             close(client_fd);
             exit(EXIT_FAILURE);
         }
         sent += n;
     }
+
+    fprintf(stderr, "server: finished sending payload for chunk %d\n", chunk_id);
 
     free(buffer);
     close(client_fd);
@@ -70,6 +89,9 @@ int main(int argc, char *argv[]) {
         exit(EXIT_FAILURE);
     }
     const char *filename = argv[1];
+
+    // Ignore SIGPIPE so that sending to a closed socket returns EPIPE instead
+    signal(SIGPIPE, SIG_IGN);
 
     struct stat st;
     if (stat(filename, &st) != 0) { perror("stat"); exit(EXIT_FAILURE); }
@@ -96,39 +118,117 @@ int main(int argc, char *argv[]) {
     }
 
     // ============================================================
-    // FIXED HANDSHAKE: Accept first connection, get N, send total_size
+    // Initial handshake: accept first connection, receive N, reply with total size
     // ============================================================
-    int first_fd = accept(listen_fd, NULL, NULL);
+    int *client_fds = NULL;
+    int first_fd = -1;
     uint32_t net_N;
-    recv(first_fd, &net_N, 4, MSG_WAITALL);
-    int N = ntohl(net_N);
-    
-    // Send total file size back to the client
-    uint32_t net_size = htonl(total_size);
-    send(first_fd, &net_size, 4, 0);
-    
-    close(first_fd);
+    int N;
 
-    printf("Server: Transferring %zu bytes using %d chunks\n", total_size, N);
-    size_t chunk_size = (total_size + N - 1) / N;
-
-    int client_fds[N];
-    for (int i = 0; i < N; i++) {
-        client_fds[i] = accept(listen_fd, NULL, NULL);
-        printf("Server: Accepted connection %d\n", i + 1);
+    while (1) {
+        first_fd = accept(listen_fd, NULL, NULL);
+        if (first_fd < 0) {
+            if (errno == EINTR) continue;
+            perror("accept handshake failed");
+            exit(EXIT_FAILURE);
+        }
+        break;
     }
 
+    if (recv(first_fd, &net_N, sizeof(net_N), MSG_WAITALL) != sizeof(net_N)) {
+        perror("recv N failed");
+        close(first_fd);
+        exit(EXIT_FAILURE);
+    }
+
+    N = ntohl(net_N);
+    if (N <= 0) {
+        fprintf(stderr, "Invalid N: %d\n", N);
+        close(first_fd);
+        exit(EXIT_FAILURE);
+    }
+
+    uint32_t net_size = htonl(total_size);
+    if (send(first_fd, &net_size, sizeof(net_size), 0) != sizeof(net_size)) {
+        perror("send total_size failed");
+        close(first_fd);
+        exit(EXIT_FAILURE);
+    }
+
+    client_fds = malloc(sizeof(int) * N);
+    if (!client_fds) {
+        perror("malloc client_fds");
+        close(first_fd);
+        exit(EXIT_FAILURE);
+    }
+
+    client_fds[0] = first_fd;
+    printf("Server: Transferring %zu bytes using %d chunks\n", total_size, N);
+
+    // ============================================================
+    // Accept the remaining N-1 connections and discard the 4-byte total_size header
+    // ============================================================
+    for (int i = 1; i < N; i++) {
+        int fd;
+        while (1) {
+            struct sockaddr_in client_addr;
+            socklen_t client_len = sizeof(client_addr);
+            fd = accept(listen_fd, (struct sockaddr*)&client_addr, &client_len);
+            if (fd < 0) {
+                if (errno == EINTR) continue;
+                perror("accept client connection failed");
+                for (int j = 0; j < i; j++) close(client_fds[j]);
+                free(client_fds);
+                exit(EXIT_FAILURE);
+            }
+            break;
+        }
+
+        uint32_t discard_size;
+        if (recv(fd, &discard_size, sizeof(discard_size), MSG_WAITALL) != sizeof(discard_size)) {
+            perror("recv total_size header failed");
+            close(fd);
+            for (int j = 0; j < i; j++) close(client_fds[j]);
+            free(client_fds);
+            exit(EXIT_FAILURE);
+        }
+
+        client_fds[i] = fd;
+    }
+
+    size_t chunk_size = (total_size + N - 1) / N;
+
+    // ============================================================
+    // Fork N children, each processing one client connection
+    // ============================================================
     for (int i = 0; i < N; i++) {
         pid_t pid = fork();
+        if (pid < 0) {
+            perror("fork failed");
+            for (int j = 0; j < N; j++) close(client_fds[j]);
+            free(client_fds);
+            exit(EXIT_FAILURE);
+        }
+
         if (pid == 0) {
+            close(listen_fd);
             off_t offset = (off_t)i * chunk_size;
             size_t actual_size = (i == N - 1) ? (total_size - offset) : chunk_size;
             server_child_process(client_fds[i], i + 1, filename, offset, actual_size);
-            exit(0);
+            exit(EXIT_SUCCESS);
+        }
+
+        close(client_fds[i]);
+    }
+
+    free(client_fds);
+
+    for (int i = 0; i < N; i++) {
+        if (wait(NULL) < 0) {
+            perror("wait failed");
+            exit(EXIT_FAILURE);
         }
     }
 
-    for (int i = 0; i < N; i++) wait(NULL);
-    close(listen_fd);
     return 0;
 }
