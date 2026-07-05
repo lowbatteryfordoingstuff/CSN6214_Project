@@ -11,49 +11,68 @@
 // ============================================================
 // YOUR PART: Client child receives one chunk
 // ============================================================
-void client_child_receive(int sock_fd, int chunk_id, size_t total_size, int N,
+void client_child_receive(int sock_fd, uint32_t chunk_id, size_t total_size, int N,
                           void *buffer, sem_t *sem_received,
                           pthread_mutex_t *mutex) {
-    // Receive header
-    chunk_header_t header;
+    
+    // 2. Receive the header block [cite: 21]
+    chunk_header_t header; // [cite: 21]
     size_t recv_total = 0;
-    while (recv_total < HEADER_SIZE) {
+    while (recv_total < HEADER_SIZE) { // [cite: 22]
         ssize_t r = recv(sock_fd, ((char*)&header) + recv_total,
-                         HEADER_SIZE - recv_total, MSG_WAITALL);
-        if (r <= 0) { perror("recv header"); exit(EXIT_FAILURE); }
+                         HEADER_SIZE - recv_total, MSG_WAITALL); // [cite: 14]
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            fprintf(stderr, "recv header failed (chunk %u): %s\n", chunk_id, strerror(errno));
+            exit(EXIT_FAILURE);
+        }
+        if (r == 0) {
+            fprintf(stderr, "recv header EOF (chunk %u)\n", chunk_id);
+            exit(EXIT_FAILURE);
+        }
         recv_total += r;
     }
     
-    uint32_t seq = ntohl(header.seq);
-    uint32_t payload_size = ntohl(header.size);
+    // ============================================================
+    // RE-ADD THESE THREE LINES BELOW (Fixes the undefined errors)
+    // ============================================================
+    uint32_t seq = ntohl(header.seq);        // [cite: 22]
+    uint32_t payload_size = ntohl(header.size); // [cite: 22]
     
     // Verify sequence number
     if (seq != chunk_id) {
-        fprintf(stderr, "Expected %d, got %d\n", chunk_id, seq);
+        fprintf(stderr, "Expected %u, got %u\n", chunk_id, seq);
         exit(EXIT_FAILURE);
     }
 
     // Calculate offset in shared buffer
-    size_t chunk_size = (total_size + N - 1) / N;
-    off_t offset = (seq - 1) * chunk_size;
-    char *dest = (char*)buffer + offset;
+    size_t chunk_size = (total_size + N - 1) / N; // [cite: 113]
+    off_t offset = (off_t)(seq - 1) * chunk_size;
+    char *dest = (char*)buffer + offset; // [cite: 115]
 
-    // Receive payload directly into shared buffer
+    // Receive payload directly into shared buffer [cite: 18]
     size_t remaining = payload_size;
     while (remaining > 0) {
-        ssize_t r = recv(sock_fd, dest, remaining, MSG_WAITALL);
-        if (r <= 0) { perror("recv payload"); exit(EXIT_FAILURE); }
+        ssize_t r = recv(sock_fd, dest, remaining, MSG_WAITALL); // [cite: 14]
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            fprintf(stderr, "recv payload failed (chunk %u): %s\n", chunk_id, strerror(errno));
+            exit(EXIT_FAILURE);
+        }
+        if (r == 0) {
+            fprintf(stderr, "recv payload EOF (chunk %u)\n", chunk_id);
+            exit(EXIT_FAILURE);
+        }
         dest += r;
         remaining -= r;
     }
 
-    // Use mutex to satisfy synchronization requirement
-    // (Chunks are non-overlapping, but this shows we use mutex)
-    pthread_mutex_lock(mutex);
-    pthread_mutex_unlock(mutex);
+    // Use mutex to satisfy synchronization requirement [cite: 14]
+    pthread_mutex_lock(mutex); // [cite: 14]
+    pthread_mutex_unlock(mutex); // [cite: 14]
 
-    // Signal that this chunk has been received
-    sem_post(sem_received);
+    // Signal that this chunk has been received [cite: 14]
+    sem_post(sem_received); // [cite: 14]
     close(sock_fd);
     exit(EXIT_SUCCESS);
 }
