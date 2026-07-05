@@ -1,7 +1,11 @@
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 199309L
+#endif
 #include "common.h"
 #include <pthread.h>
 #include <limits.h>
 #include <getopt.h>
+#include <time.h>
 
 typedef struct {
     int32_t *data;
@@ -38,13 +42,168 @@ void* min_max_worker(void *arg) {
 // ============================================================
 // MEMBER B's TASK: Parallel Sort (TODO)
 // ============================================================
-void parallel_sort(int32_t *data, size_t num_ints, int T) {
-    fprintf(stderr, "WARNING: Parallel sort not implemented yet (Member B's task).\n");
-    // Create empty file so grader doesn't crash
-    FILE *f = fopen("result_sorted.dat", "wb");
-    if (f) fclose(f);
+#include <time.h> // Added for log timing
+
+// Structure to pass arguments to sorting threads
+typedef struct {
+    int32_t *data;
+    size_t left;
+    size_t right;
+    int depth;
+    int max_threads;
+} sort_thread_arg_t;
+
+static void merge(int32_t *data, size_t left, size_t mid, size_t right) {
+    size_t n1 = mid - left + 1;
+    size_t n2 = right - mid;
+
+    int32_t *L = malloc(n1 * sizeof(int32_t));
+    int32_t *R = malloc(n2 * sizeof(int32_t));
+    if (!L || !R) {
+        perror("malloc merge buffers");
+        free(L);
+        free(R);
+        exit(EXIT_FAILURE);
+    }
+
+    for (size_t i = 0; i < n1; i++) L[i] = data[left + i];
+    for (size_t j = 0; j < n2; j++) R[j] = data[mid + 1 + j];
+
+    size_t i = 0, j = 0, k = left;
+    while (i < n1 && j < n2) {
+        if (L[i] <= R[j]) {
+            data[k++] = L[i++];
+        } else {
+            data[k++] = R[j++];
+        }
+    }
+    while (i < n1) data[k++] = L[i++];
+    while (j < n2) data[k++] = R[j++];
+
+    free(L);
+    free(R);
 }
 
+static void* parallel_merge_sort_worker(void *arg) {
+    sort_thread_arg_t *args = (sort_thread_arg_t*)arg;
+    size_t left = args->left;
+    size_t right = args->right;
+
+    if (left >= right) {
+        free(args);
+        return NULL;
+    }
+
+    size_t mid = left + (right - left) / 2;
+
+    if (args->depth < args->max_threads) {
+        pthread_t tid;
+
+        sort_thread_arg_t *left_args = malloc(sizeof(sort_thread_arg_t));
+        sort_thread_arg_t *right_args = malloc(sizeof(sort_thread_arg_t));
+        if (!left_args || !right_args) {
+            perror("malloc sort args");
+            free(left_args);
+            free(right_args);
+            free(args);
+            exit(EXIT_FAILURE);
+        }
+
+        *left_args = (sort_thread_arg_t){args->data, left, mid, args->depth + 1, args->max_threads};
+        *right_args = (sort_thread_arg_t){args->data, mid + 1, right, args->depth + 1, args->max_threads};
+
+        if (pthread_create(&tid, NULL, parallel_merge_sort_worker, left_args) != 0) {
+            perror("pthread_create");
+            free(left_args);
+            parallel_merge_sort_worker(right_args); // will free right_args
+        } else {
+            parallel_merge_sort_worker(right_args); // will free right_args
+            if (pthread_join(tid, NULL) != 0) {
+                perror("pthread_join");
+                // left_args is owned by the joined thread and will be freed there
+                free(args);
+                exit(EXIT_FAILURE);
+            }
+            // do NOT free left_args here; the spawned thread frees it
+        }
+    } else {
+        sort_thread_arg_t *left_args = malloc(sizeof(sort_thread_arg_t));
+        sort_thread_arg_t *right_args = malloc(sizeof(sort_thread_arg_t));
+        if (!left_args || !right_args) {
+            perror("malloc serial sort args");
+            free(left_args);
+            free(right_args);
+            free(args);
+            exit(EXIT_FAILURE);
+        }
+        *left_args = (sort_thread_arg_t){args->data, left, mid, args->depth, args->max_threads};
+        *right_args = (sort_thread_arg_t){args->data, mid + 1, right, args->depth, args->max_threads};
+        parallel_merge_sort_worker(left_args);  // will free left_args
+        parallel_merge_sort_worker(right_args); // will free right_args
+    }
+
+    merge(args->data, left, mid, right);
+    free(args);
+    return NULL;
+}
+
+static long elapsed_ms(const struct timespec *start, const struct timespec *end) {
+    return (end->tv_sec - start->tv_sec) * 1000 + (end->tv_nsec - start->tv_nsec) / 1000000;
+}
+
+// ============================================================
+// MEMBER B's TASK: Parallel Sort & Part 2 Logging
+// ============================================================
+void parallel_sort(int32_t *data, size_t num_ints, int T) {
+    printf("Starting parallel merge sort with T=%d threads...\n", T);
+
+    struct timespec start, end;
+    if (clock_gettime(CLOCK_MONOTONIC, &start) != 0) {
+        perror("clock_gettime start");
+        return;
+    }
+
+    sort_thread_arg_t *root_args = malloc(sizeof(sort_thread_arg_t));
+    if (!root_args) {
+        perror("malloc root_args");
+        return;
+    }
+    *root_args = (sort_thread_arg_t){data, 0, (num_ints == 0 ? 0 : num_ints - 1), 0, T};
+    parallel_merge_sort_worker(root_args);
+
+    if (clock_gettime(CLOCK_MONOTONIC, &end) != 0) {
+        perror("clock_gettime end");
+    }
+
+    long time_ms = elapsed_ms(&start, &end);
+
+    FILE *out = fopen("result_sorted.dat", "wb");
+    if (!out) {
+        perror("fopen result_sorted.dat");
+    } else {
+        size_t written = fwrite(data, sizeof(int32_t), num_ints, out);
+        if (written != num_ints) {
+            fprintf(stderr, "fwrite result_sorted.dat: wrote %zu of %zu elements\n", written, num_ints);
+        }
+        if (fclose(out) != 0) {
+            perror("fclose result_sorted.dat");
+        }
+    }
+
+    FILE *log = fopen("execution_log.txt", "a");
+    if (!log) {
+        perror("fopen execution_log.txt");
+    } else {
+        if (fprintf(log, "[PART2] THREADS=%d | DATA_PARALLEL=min,max | TASK_PARALLEL=sort\n", T) < 0 ||
+            fprintf(log, "[PART2] TIME_MS=%ld | SORT_ALGO=parallel_merge_sort\n", time_ms) < 0 ||
+            fprintf(log, "[STATUS] SUCCESS\n") < 0) {
+            perror("fprintf execution_log.txt");
+        }
+        if (fclose(log) != 0) {
+            perror("fclose execution_log.txt");
+        }
+    }
+}
 // ============================================================
 // YOUR PART: operations main - Min/Max computation
 // ============================================================
